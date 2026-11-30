@@ -12,6 +12,7 @@ import {
   proposeAddSlides,
   proposeAttach,
   proposeUpdateSlide,
+  proposeReplaceImage,
   proposeEditItems,
   proposeChangeType,
   proposeReorder,
@@ -95,7 +96,10 @@ export function registerWriteTools(server: McpServer, ctx: McpContext): void {
       description:
         "Bitta slaydning FAQAT yuborilgan maydonlarini o'zgartirishni TAKLIF qiladi (qolganlari tegilmaydi). " +
         "null — maydonni tozalash (imageUrl, notes, body). Faqat shu slayd turiga tegishli maydonlar qabul qilinadi. " +
-        "To'g'ri javobni almashtirish: correct — variantlar tartib raqamlari (0 dan). Kanvas kontent slaydda: elements[{id, text, x, y, w, h}]. " +
+        "To'g'ri javobni almashtirish: correct — variantlar tartib raqamlari (0 dan). Kanvas kontent slaydda: " +
+        "elements[{id, text, x, y, w, h, rotation, z}] va rasm elementida {id, url, fit} — RASMNI ALMASHTIRISH shu yo'l " +
+        "(imageUrl kanva slaydda yangi rasm qo'shadi, almashtirmaydi). url faqat /uploads/... (create_image_upload). " +
+        "Xato kodlari: [ELEMENT_NOT_FOUND], [INVALID_FIELD_FOR_ELEMENT_TYPE], [INVALID_IMAGE_URL], [VERSION_CONFLICT]. " +
         "Natija to'liq tekshiriladi (masalan bitta javobli savolda aynan bitta to'g'ri javob). " +
         READ_FIRST + " " + CONFIRM_RULE,
       inputSchema: {
@@ -111,6 +115,32 @@ export function registerWriteTools(server: McpServer, ctx: McpContext): void {
         const me = await guard(ctx, "quiz:write");
         limitProposals(ctx);
         return ok(await proposeUpdateSlide(ctx, me, args));
+      }),
+  );
+
+  server.registerTool(
+    "replace_slide_image",
+    {
+      title: "Slayddagi asosiy rasmni almashtirish (tasdiq bilan)",
+      description:
+        "Slayddagi ASOSIY rasmni yangisiga almashtirishni TAKLIF qiladi: sahifa slaydi (PDF/NotebookLM) va savol rasmi — " +
+        "imageUrl; kanva slayd — eng katta rasm elementi (id, o'lcham, joylashuv o'zgarmaydi). Bir xil o'lchamdagi bir nechta " +
+        "rasm bo'lsa [AMBIGUOUS_IMAGE] — unda update_slide + elements[{id, url}] ishlating. url faqat /uploads/... " +
+        "(create_image_upload bilan yuklangan, PNG/JPEG/WebP). Eski fayl o'chirilmaydi, versiyalar tarixidan tiklash mumkin. " +
+        READ_FIRST + " " + CONFIRM_RULE,
+      inputSchema: {
+        quizId: z.string().min(1).max(100),
+        quizVersion: z.number().int().min(1),
+        slideId: z.string().min(1).max(100),
+        url: z.string().min(1).max(LIMITS.url).describe("/uploads/... yoki https://robbitquiz.uz/uploads/..."),
+      },
+      annotations: PROPOSE,
+    },
+    (args) =>
+      run(async () => {
+        const me = await guard(ctx, "quiz:write");
+        limitProposals(ctx);
+        return ok(await proposeReplaceImage(ctx, me, args));
       }),
   );
 

@@ -14,6 +14,7 @@ import {
 } from "../lib/quizWrite.js";
 import { applyItemOps, changeType, type ItemOp, type TypeExtra } from "../lib/slideItems.js";
 import { CATALOG_LABELS, findLesson, attachQuizIfUnchanged, type Catalog } from "../lib/lessons.js";
+import { normalizeUploadUrl, checkUploadedImage, publicUploadUrl } from "../lib/uploadedImage.js";
 import {
   TYPE_LABELS,
   type QType,
@@ -62,7 +63,7 @@ function computeSlide(tool: SlideTool, current: BuiltSlide, p: any): BuiltSlide 
 }
 
 export const CONFLICT_MESSAGE =
-  "Quiz siz tasdiqlaguningizcha boshqa joyda o'zgartirildi, avval get_quiz bilan yangisini o'qing.";
+  "[VERSION_CONFLICT] Quiz siz tasdiqlaguningizcha boshqa joyda o'zgartirildi, avval get_quiz bilan yangisini o'qing.";
 
 // ---------- Oddiy xotiradagi tezlik chegarasi (grant boshiga) ----------
 const buckets = new Map<string, number[]>();
@@ -115,7 +116,7 @@ async function editableQuiz(me: McpUser, quizId: string, quizVersion: number) {
   const quiz = await prisma.quiz.findUnique({ where: { id: quizId }, select: { id: true, title: true, version: true, _count: { select: { slides: true } } } });
   if (!quiz) throw new McpToolError("Quiz topilmadi.");
   if (quiz.version !== quizVersion) {
-    throw new McpToolError(`Quiz versiyasi o'zgargan (siz bergan: ${quizVersion}, hozirgi: ${quiz.version}). Avval get_quiz bilan yangisini o'qing.`);
+    throw new McpToolError(`[VERSION_CONFLICT] Quiz versiyasi o'zgargan (siz bergan: ${quizVersion}, hozirgi: ${quiz.version}). Avval get_quiz bilan yangisini o'qing.`);
   }
   return quiz;
 }
@@ -134,6 +135,7 @@ interface ProposalCore {
   preview: string;
   diff: unknown;
   warnings: string[];
+  extra?: Record<string, unknown>; // natijaga qo'shimcha maydonlar (masalan rasm havolalari)
 }
 
 async function savePending(ctx: McpContext, p: ProposalCore) {
@@ -168,6 +170,7 @@ async function savePending(ctx: McpContext, p: ProposalCore) {
     summary: p.summary,
     preview: [p.preview, ...p.warnings].join("\n\n"),
     diff: p.diff,
+    ...(p.extra ?? {}),
     nextStep:
       "HECH NARSA SAQLANMADI. Yuqoridagi preview'ni foydalanuvchiga o'zbek tilida to'liq ko'rsating va " +
       "aniq roziligini so'rang. Faqat foydalanuvchi rozi bo'lsa confirm_action({ actionId }) ni chaqiring; " +
@@ -330,9 +333,11 @@ export async function proposeUpdateSlide(
   const idx = slides.findIndex((s) => s.id === args.slideId);
   if (idx < 0) throw new McpToolError("Slayd topilmadi — get_quiz bilan yangi ro'yxatni oling.");
   const { diff } = wrapValidation(() => applyChanges(slideRowToBuilt(slides[idx]), args.changes));
+  await assertElementImages(args.changes);
   const w = liveWarning(quiz.id);
-  const lines = [`Quiz: «${quiz.title}», ${idx + 1}-slayd`, "O'zgaradi:"];
+  const lines = [`«${quiz.title}», ${idx + 1}-slayd`, "O'zgaradi:"];
   for (const d of diff) lines.push(`• ${d.label}: ${d.before} → ${d.after}`);
+  const images = imageChanges(diff);
   return savePending(ctx, {
     tool: "update_slide",
     params: { quizId: quiz.id, slideId: args.slideId, changes: args.changes },
@@ -342,7 +347,78 @@ export async function proposeUpdateSlide(
     preview: lines.join("\n"),
     diff: diff satisfies FieldDiff[],
     warnings: w ? [w] : [],
+    extra: images.length
+      ? {
+          images,
+          // Bitta rasm almashsa — ustoz tasdiqlashdan oldin ikkalasini ochib ko'radi
+          ...(images.length === 1 ? { beforeThumbUrl: images[0].beforeUrl, afterThumbUrl: images[0].afterUrl } : {}),
+        }
+      : undefined,
   });
+}
+
+/** changes.elements[].url — fayl serverda bormi va rasmmi (format applyChanges'da tekshirilgan). */
+async function assertElementImages(changes: SlideChanges): Promise<void> {
+  const errs: string[] = [];
+  for (const e of changes.elements ?? []) {
+    if (e.url === undefined) continue;
+    const v = normalizeUploadUrl(e.url);
+    const why = v ? await checkUploadedImage(v) : "manzil noto'g'ri";
+    if (why) errs.push(`[INVALID_IMAGE_URL] "${e.id}": ${why}`);
+  }
+  if (errs.length) throw new McpToolError(`Ma'lumot noto'g'ri:\n- ${errs.join("\n- ")}`);
+}
+
+/** Diff'dan rasm almashuvlari — eski va yangi rasmning to'liq havolalari bilan. */
+function imageChanges(diff: FieldDiff[]) {
+  return diff
+    .filter((d) => d.field.endsWith(".url") || d.field === "imageUrl" || d.field === "mcp-img")
+    .map((d) => ({
+      field: d.field,
+      before: d.before,
+      after: d.after,
+      beforeUrl: publicUploadUrl(d.before),
+      afterUrl: publicUploadUrl(d.after),
+    }));
+}
+
+/**
+ * Slayddagi ASOSIY rasmni almashtirish (replace_slide_image): rasm qaysi maydonda turganini
+ * o'zi aniqlaydi va oddiy update_slide taklifini yaratadi (tasdiq, versiya, tarix — bir xil).
+ */
+export async function proposeReplaceImage(
+  ctx: McpContext,
+  me: McpUser,
+  args: { quizId: string; quizVersion: number; slideId: string; url: string },
+) {
+  const url = normalizeUploadUrl(args.url);
+  if (!url) throw new McpToolError("[INVALID_IMAGE_URL] Rasm faqat /uploads/... yoki https://robbitquiz.uz/uploads/... bo'lishi mumkin.");
+  const quiz = await editableQuiz(me, args.quizId, args.quizVersion);
+  const { row } = await slideOf(quiz.id, args.slideId);
+  const d = slideRowToBuilt(row).data ?? {};
+  let changes: SlideChanges;
+  if (Array.isArray(d.elements)) {
+    const imgs = d.elements.filter((e: any) => e?.type === "image");
+    if (imgs.length === 0) throw new McpToolError("[NO_IMAGE] Bu slaydda rasm yo'q. Yangi rasm qo'shish uchun update_slide (imageUrl) ishlating.");
+    const area = (e: any) => Math.max(0, Number(e.w) || 0) * Math.max(0, Number(e.h) || 0);
+    const sorted = [...imgs].sort((a, b) => area(b) - area(a));
+    if (sorted.length > 1 && area(sorted[0]) === area(sorted[1])) {
+      throw new McpToolError(
+        `[AMBIGUOUS_IMAGE] Slaydda bir xil o'lchamdagi bir nechta rasm bor (${sorted.filter((e) => area(e) === area(sorted[0])).map((e) => e.id).join(", ")}). ` +
+          "update_slide bilan kerakli elementni id bo'yicha almashtiring: changes.elements: [{ id, url }].",
+      );
+    }
+    changes = { elements: [{ id: String(sorted[0].id), url }] };
+  } else if (d.imageUrl) {
+    changes = { imageUrl: url };
+  } else {
+    throw new McpToolError("[NO_IMAGE] Bu slaydda rasm yo'q. Yangi rasm qo'shish uchun update_slide (imageUrl) ishlating.");
+  }
+  if (!changes.elements) {
+    const why = await checkUploadedImage(url);
+    if (why) throw new McpToolError(`[INVALID_IMAGE_URL] ${why}`);
+  }
+  return proposeUpdateSlide(ctx, me, { quizId: quiz.id, quizVersion: args.quizVersion, slideId: args.slideId, changes });
 }
 
 async function slideOf(quizId: string, slideId: string) {
@@ -603,6 +679,7 @@ export async function confirmAction(ctx: McpContext, me: McpUser, actionId: stri
         const row = await prisma.slide.findFirst({ where: { id: p.slideId, quizId: a.quizId! } });
         if (!row) throw new McpToolError("Slayd topilmadi — get_quiz bilan yangi ro'yxatni oling.");
         const slide = wrapValidation(() => computeSlide(a.tool as SlideTool, slideRowToBuilt(row), p));
+        if (a.tool === "update_slide") await assertElementImages(p.changes as SlideChanges);
         await localizeOrFail([slide]);
         const w = await writeQuiz(a.quizId!, { expectedVersion: a.quizVersion!, source: "mcp", actor, summary: a.summary }, async (tx) => {
           const still = await tx.slide.findFirst({ where: { id: row.id, quizId: a.quizId! }, select: { id: true } });

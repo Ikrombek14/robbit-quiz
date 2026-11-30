@@ -5,6 +5,7 @@ import { quizAccess } from "../../lib/quizAccess.js";
 import { parseSlide } from "../../lib/slides.js";
 import { listItems } from "../../lib/slideItems.js";
 import { CATALOGS, CATALOG_LABELS, loadLessons, slideStats } from "../../lib/lessons.js";
+import { normalizeUploadUrl, publicUploadUrl } from "../../lib/uploadedImage.js";
 import { guard, ok, run, McpToolError, type McpContext } from "../context.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -36,14 +37,37 @@ function slideHeadline(kind: string, data: any): string {
 
 // To'liq slayd ma'lumoti — qalam chizmalarining (draw) nuqtalari juda katta bo'lgani uchun
 // faqat soni ko'rsatiladi (Claude'ga keraksiz yuk).
+// Rasm elementlari va imageUrl uchun fullUrl — ustoz/ilova rasmni ochib ko'ra olsin.
 function slimData(data: any): any {
-  if (!data || !Array.isArray(data.elements)) return data;
+  if (!data) return data;
+  if (!Array.isArray(data.elements)) {
+    const full = publicUploadUrl(data.imageUrl);
+    return full ? { ...data, fullImageUrl: full } : data;
+  }
   return {
     ...data,
-    elements: data.elements.map((e: any) =>
-      e?.type === "draw" ? { ...e, points: undefined, pointCount: Array.isArray(e.points) ? e.points.length : 0 } : e,
-    ),
+    elements: data.elements.map((e: any) => {
+      if (e?.type === "draw") return { ...e, points: undefined, pointCount: Array.isArray(e.points) ? e.points.length : 0 };
+      if (e?.type === "image") {
+        const full = publicUploadUrl(e.url);
+        return full ? { ...e, fullUrl: full } : e;
+      }
+      return e;
+    }),
   };
+}
+
+/** Slayd data'sida shu rasm qayerda ishlatilgan (element id'lari / maydon nomlari). */
+function imageSpots(data: any, url: string): string[] {
+  const spots: string[] = [];
+  if (!data) return spots;
+  if (data.imageUrl === url) spots.push("imageUrl");
+  for (const e of Array.isArray(data.elements) ? data.elements : []) if (e?.type === "image" && e.url === url) spots.push(`element:${e.id}`);
+  if (data.background?.type === "image" && data.background.value === url) spots.push("background");
+  (Array.isArray(data.options) ? data.options : []).forEach((o: any, i: number) => {
+    if (o?.imageUrl === url) spots.push(`option:${i}`);
+  });
+  return spots;
 }
 
 async function linkedQuizIds(): Promise<string[]> {
@@ -267,6 +291,70 @@ export function registerReadTools(server: McpServer, ctx: McpContext): void {
         const offset = args.offset ?? 0;
         const limit = args.limit ?? 100;
         return ok({ total: filtered.length, offset, lessons: filtered.slice(offset, offset + limit) });
+      }),
+  );
+
+  server.registerTool(
+    "find_image_usages",
+    {
+      title: "Rasm qayerda ishlatilgan",
+      description:
+        "Bitta rasm (/uploads/... yoki https://robbitquiz.uz/uploads/...) qaysi quiz va slaydlarda ishlatilganini topadi — " +
+        "masalan xato rasmni barcha nusxa quizlarda almashtirish uchun. Faqat o'zingiz ko'ra oladigan quizlar " +
+        "(admin — hammasi). Natijada slayd tartib raqami va rasm turgan joy: imageUrl, element:<id>, option:<n>, background.",
+      inputSchema: {
+        url: z.string().min(1).max(1000),
+        limit: z.number().int().min(1).max(200).optional().describe("Standart: 100"),
+      },
+      annotations: READ_ONLY,
+    },
+    (args) =>
+      run(async () => {
+        const me = await guard(ctx, "quiz:read");
+        const url = normalizeUploadUrl(args.url);
+        if (!url) throw new McpToolError("[INVALID_IMAGE_URL] Faqat /uploads/... yoki https://robbitquiz.uz/uploads/... rasm qidiriladi.");
+        const scope = me.isAdmin ? {} : { quiz: { OR: [{ teacherId: me.id }, { id: { in: await linkedQuizIds() } }] } };
+        const rows = await prisma.slide.findMany({
+          where: { data: { contains: url }, ...scope },
+          select: { id: true, quizId: true, order: true, data: true },
+          take: 1000,
+        });
+        const hits = rows
+          .map((r) => {
+            let d: any = null;
+            try {
+              d = JSON.parse(r.data);
+            } catch {
+              d = null;
+            }
+            return { ...r, spots: imageSpots(d, url) };
+          })
+          .filter((r) => r.spots.length > 0);
+        const quizIds = [...new Set(hits.map((h) => h.quizId))];
+        const [quizzes, allSlides] = await Promise.all([
+          prisma.quiz.findMany({ where: { id: { in: quizIds } }, select: { id: true, title: true, version: true } }),
+          prisma.slide.findMany({ where: { quizId: { in: quizIds } }, select: { id: true, quizId: true }, orderBy: { order: "asc" } }),
+        ]);
+        const qmap = new Map(quizzes.map((q) => [q.id, q]));
+        const position = new Map<string, number>();
+        const seen = new Map<string, number>();
+        for (const s of allSlides) {
+          const n = (seen.get(s.quizId) ?? 0) + 1;
+          seen.set(s.quizId, n);
+          position.set(s.id, n);
+        }
+        const usages = hits
+          .map((h) => ({
+            quizId: h.quizId,
+            quizTitle: qmap.get(h.quizId)?.title ?? "?",
+            quizVersion: qmap.get(h.quizId)?.version,
+            slideId: h.id,
+            position: position.get(h.id) ?? null,
+            spots: h.spots,
+          }))
+          .sort((a, b) => a.quizTitle.localeCompare(b.quizTitle) || (a.position ?? 0) - (b.position ?? 0));
+        const limit = args.limit ?? 100;
+        return ok({ url, fullUrl: publicUploadUrl(url), total: usages.length, usages: usages.slice(0, limit) });
       }),
   );
 }

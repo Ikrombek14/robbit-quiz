@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { normalizeUploadUrl } from "./uploadedImage.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -299,11 +300,22 @@ export const slideChangesShape = {
         y: z.number().min(-720).max(1440).optional(),
         w: z.number().min(1).max(2560).optional(),
         h: z.number().min(1).max(1440).optional(),
+        url: z
+          .string()
+          .max(LIMITS.url)
+          .optional()
+          .describe("Faqat type=image: yangi rasm — /uploads/... yoki https://robbitquiz.uz/uploads/... (create_image_upload bilan yuklang)"),
+        fit: z.enum(["cover", "contain", "fill"]).optional().describe("Faqat type=image"),
+        rotation: z.number().min(-360).max(360).optional(),
+        z: z.number().int().min(-1000).max(1000).optional().describe("Qatlam tartibi"),
       }),
     )
     .max(50)
     .optional()
-    .describe("Kanvas CONTENT slayd: id bo'yicha bitta yoki bir nechta elementning matni/joylashuvi (get_slide'dagi data.elements)"),
+    .describe(
+      "Kanvas CONTENT slayd: id bo'yicha bir yoki bir nechta elementni o'zgartirish (get_slide'dagi data.elements). " +
+        "Rasmni ALMASHTIRISH shu yerda: {id, url}. Faqat yuborilgan maydonlar o'zgaradi, yangi element yaratilmaydi.",
+    ),
 };
 export const slideChangesSchema = z.object(slideChangesShape);
 export type SlideChanges = z.infer<typeof slideChangesSchema>;
@@ -444,12 +456,38 @@ export function applyChanges(current: BuiltSlide, changes: SlideChanges): { slid
       setText("mcp-body", "Matn", v, () => contentData("", v ?? "", null).elements[0]);
     }
     if (changes.imageUrl !== undefined) {
-      const v = changes.imageUrl === null ? null : checkImageUrl(changes.imageUrl);
-      setText("mcp-img", "Rasm", v, () => contentData("", "", v).elements[0]);
+      // Slaydda MCP yaratmagan rasm(lar) bo'lsa — yangisini USTIGA qo'shmaymiz (eski xato), elements[{id,url}] kerak
+      const foreign = els.filter((e) => e?.type === "image" && e.id !== "mcp-img");
+      if (!byId("mcp-img") && foreign.length > 0) {
+        errs.push(
+          `[USE_ELEMENT_URL] Bu slaydda rasm elementi bor (${foreign.map((e) => e.id).join(", ")}). Rasmni almashtirish uchun ` +
+            "changes.elements: [{ id, url }] yoki replace_slide_image ishlating.",
+        );
+      } else {
+        const v = changes.imageUrl === null ? null : checkImageUrl(changes.imageUrl);
+        setText("mcp-img", "Rasm", v, () => contentData("", "", v).elements[0]);
+      }
     }
     for (const p of changes.elements ?? []) {
       const el = byId(p.id);
-      if (!el) { errs.push(`"${p.id}" id'li element topilmadi (get_slide'dagi data.elements'ni qarang)`); continue; }
+      if (!el) { errs.push(`[ELEMENT_NOT_FOUND] "${p.id}" id'li element topilmadi (get_slide'dagi data.elements'ni qarang)`); continue; }
+      const kind = el.type === "image" ? "rasm" : el.type === "text" ? "matn" : String(el.type);
+      if (p.url !== undefined || p.fit !== undefined) {
+        if (el.type !== "image") {
+          errs.push(`[INVALID_FIELD_FOR_ELEMENT_TYPE] "${p.id}" — ${kind} elementi; url/fit faqat rasm (image) elementida bo'ladi`);
+          continue;
+        }
+        if (p.url !== undefined) {
+          // Format shu yerda; fayl mavjudligi va turi — taklifdan oldin (asinxron, actions.ts)
+          const v = normalizeUploadUrl(p.url);
+          if (!v) { errs.push(`[INVALID_IMAGE_URL] "${p.id}": rasm faqat /uploads/... yoki https://robbitquiz.uz/uploads/... bo'lishi mumkin`); continue; }
+          push(`element:${p.id}.url`, `Element ${p.id} (rasm)`, el.url, v);
+          el.url = v;
+        }
+        if (p.fit !== undefined) { push(`element:${p.id}.fit`, `Element ${p.id} (rasm) joylashuvi`, el.fit, p.fit); el.fit = p.fit; }
+      }
+      if (p.rotation !== undefined) { push(`element:${p.id}.rotation`, `Element ${p.id} (${kind}) burilishi`, el.rotation ?? 0, p.rotation); el.rotation = p.rotation; }
+      if (p.z !== undefined) { push(`element:${p.id}.z`, `Element ${p.id} (${kind}) qatlami`, el.z ?? 0, p.z); el.z = p.z; }
       if (p.text !== undefined) {
         if (el.type !== "text") { errs.push(`"${p.id}" matn elementi emas`); continue; }
         const v = cleanText(p.text, LIMITS.body);
